@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.119.3](https://github.com/philipreese/basis/compare/v0.119.2...v0.119.3) (2026-12-17)
+
+
+### Tests
+
+* **clocks:** Keep dated fixtures on consistent clocks ([7239308](https://github.com/philipreese/basis/commit/7239308e0cc67560de009b280846d5bbbc60ce01))
+
 ## [0.119.2](https://github.com/philipreese/basis/compare/v0.119.1...v0.119.2) (2026-10-06)
 
 
