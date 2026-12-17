@@ -3,6 +3,8 @@ step-up, manual revoke — attested, never automatic."""
 
 import datetime
 import os
+from collections.abc import AsyncIterator, Callable
+from pathlib import Path
 
 import pytest
 import pytest_asyncio
@@ -33,8 +35,24 @@ ATTEST = "I signed off: the stage-1 entry bar is met for this book."
 TODAY = datetime.date(2026, 10, 20)
 
 
+@pytest.fixture
+def set_grant_date(monkeypatch: pytest.MonkeyPatch) -> Callable[[datetime.date], None]:
+    """Keep UTC audit timestamps on the scenario's supplied business date."""
+
+    def set_date(day: datetime.date) -> None:
+        timestamp = datetime.datetime.combine(day, datetime.time(20), tzinfo=datetime.UTC).isoformat()
+        monkeypatch.setattr(live_grant, "_now", lambda: timestamp)
+
+    return set_date
+
+
 @pytest_asyncio.fixture
-async def maker(tmp_path, monkeypatch):
+async def maker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    set_grant_date: Callable[[datetime.date], None],
+) -> AsyncIterator[async_sessionmaker[AsyncSession]]:
+    set_grant_date(TODAY)
     monkeypatch.setattr(database, "TRADING_MODE", "live")
     monkeypatch.setenv(STAKE_VAR, "1000")  # synthetic
     engine = create_async_engine(f"sqlite+aiosqlite:///{(tmp_path / 'g.db').as_posix()}")
@@ -73,6 +91,8 @@ async def test_stage1_grant_records_hash_policy_and_sets_authority(maker):
             await session.execute(select(AuditEventModel).filter_by(event_type="LIVE_AUTHORITY_GRANTED"))
         ).scalar_one()
     assert book.live_authority == "LIVE" and book.promoted_at == grant.granted_at
+    assert datetime.datetime.fromisoformat(grant.granted_at).date() == TODAY
+    assert event.run_at == grant.granted_at
     assert book.demotion_policy_version == DEMOTION_POLICY_VERSION == grant.demotion_policy_version
     assert grant.as_raced_config_hash == "hash-B36" and grant.stake == 1000.0 and grant.kind == "STAGE1"
     assert event.payload["attestation"] == ATTEST
@@ -143,16 +163,25 @@ async def _granted_then_raised(session, new_stake="5000"):
 
 
 @pytest.mark.asyncio
-async def test_step_up_records_new_stake_same_hash_keeps_policy_version(maker):
+async def test_step_up_records_new_stake_same_hash_keeps_policy_version(
+    maker: async_sessionmaker[AsyncSession], set_grant_date: Callable[[datetime.date], None]
+) -> None:
     async with maker() as session:
         await _granted_then_raised(session)
+        set_grant_date(LATER)
         result = await step_up(session, "B36", CLEAN, ATTEST, LATER)
         grant = await session.get(LiveGrantModel, result.grant_id)
+        book = await session.get(BookModel, "B36")
+        event = (
+            await session.execute(select(AuditEventModel).filter_by(event_type="LIVE_AUTHORITY_STEPPED_UP"))
+        ).scalar_one()
     assert grant.kind == "STEP_UP" and grant.as_raced_config_hash == "hash-B36"
     assert grant.stake == 5000.0 and grant.previous_grant_id is not None
     assert "stage1_stake" not in grant.config_snapshot  # the snapshot is the public config
     assert grant.demotion_policy_version == DEMOTION_POLICY_VERSION
     assert grant.clean_rebalance_dates == [d.isoformat() for d in CLEAN]
+    assert datetime.datetime.fromisoformat(grant.granted_at).date() == LATER
+    assert book.promoted_at == event.run_at == grant.granted_at
 
 
 @pytest.mark.asyncio
@@ -166,21 +195,37 @@ async def test_step_up_records_new_stake_same_hash_keeps_policy_version(maker):
         ([CLEAN[0], CLEAN[2], datetime.date(2027, 1, 29)], "consecutive"),
     ],
 )
-async def test_step_up_date_rules(maker, dates, fragment):
+async def test_step_up_date_rules(
+    maker: async_sessionmaker[AsyncSession],
+    dates: list[datetime.date],
+    fragment: str,
+    set_grant_date: Callable[[datetime.date], None],
+) -> None:
     async with maker() as session:
         await _granted_then_raised(session)
+        step_up_date = datetime.date(2027, 2, 5)
+        set_grant_date(step_up_date)
         with pytest.raises(GrantRefused, match=fragment):
-            await step_up(session, "B36", dates, ATTEST, datetime.date(2027, 2, 5))
+            await step_up(session, "B36", dates, ATTEST, step_up_date)
 
 
 @pytest.mark.asyncio
-async def test_step_up_refuses_future_dates_smaller_stake_other_edits_and_non_live(maker, monkeypatch):
+async def test_step_up_refuses_future_dates_smaller_stake_other_edits_and_non_live(
+    maker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    set_grant_date: Callable[[datetime.date], None],
+) -> None:
     async with maker() as session:
+        set_grant_date(LATER)
         with pytest.raises(GrantRefused, match="not LIVE"):
             await step_up(session, "B36", CLEAN, ATTEST, LATER)
+        set_grant_date(TODAY)
         await _granted_then_raised(session)
+        before_last_rebalance = datetime.date(2026, 12, 30)
+        set_grant_date(before_last_rebalance)
         with pytest.raises(GrantRefused, match="future"):
-            await step_up(session, "B36", CLEAN, ATTEST, datetime.date(2026, 12, 30))
+            await step_up(session, "B36", CLEAN, ATTEST, before_last_rebalance)
+        set_grant_date(LATER)
         monkeypatch.setenv(STAKE_VAR, "500")
         with pytest.raises(GrantRefused, match="not larger") as refused:
             await step_up(session, "B36", CLEAN, ATTEST, LATER)
@@ -210,11 +255,14 @@ async def test_revoke_demotes_and_halts_but_never_downgrades_a_flatten(maker):
 
 
 @pytest.mark.asyncio
-async def test_step_up_without_any_grant_row_refuses(maker):
+async def test_step_up_without_any_grant_row_refuses(
+    maker: async_sessionmaker[AsyncSession], set_grant_date: Callable[[datetime.date], None]
+) -> None:
     async with maker() as session:
         book = await session.get(BookModel, "B36")
         book.live_authority = "LIVE"
         await session.commit()
+        set_grant_date(LATER)
         with pytest.raises(GrantRefused, match="no recorded grant"):
             await step_up(session, "B36", CLEAN, ATTEST, LATER)
         session.add(
@@ -241,7 +289,9 @@ async def test_step_up_without_any_grant_row_refuses(maker):
 
 
 @pytest.mark.asyncio
-async def test_grant_and_step_up_halt_an_active_book(maker):
+async def test_grant_and_step_up_halt_an_active_book(
+    maker: async_sessionmaker[AsyncSession], set_grant_date: Callable[[datetime.date], None]
+) -> None:
     async with maker() as session:
         result = await grant_stage1(session, "B36", ATTEST, TODAY)
         assert result.control_state == "HALT_ENTRIES"
@@ -250,6 +300,7 @@ async def test_grant_and_step_up_halt_an_active_book(maker):
         (await session.get(TradingControlModel, "B36")).state = "ACTIVE"
         await session.commit()
         os.environ[STAKE_VAR] = "5000"  # the fixture's monkeypatch restores it
+        set_grant_date(LATER)
         stepped = await step_up(session, "B36", CLEAN, ATTEST, LATER)
         assert stepped.control_state == "HALT_ENTRIES"
         assert (await session.get(TradingControlModel, "B36")).state == "HALT_ENTRIES"
@@ -340,10 +391,15 @@ def test_the_drawdown_rule_name_matches_the_anomaly_module():
     ],
 )
 async def test_regrant_after_a_drawdown_revoke_refuses_without_cooldown_and_fresh_paper_evidence(
-    maker, today, evidence, fragment
-):
+    maker: async_sessionmaker[AsyncSession],
+    today: datetime.date,
+    evidence: live_grant.PaperEvidence | None,
+    fragment: str,
+    set_grant_date: Callable[[datetime.date], None],
+) -> None:
     async with maker() as session:
         await _drawdown_revoked(session)
+        set_grant_date(today)
         with pytest.raises(GrantRefused, match=fragment):
             await grant_stage1(session, "B36", ATTEST, today, paper_evidence=lambda book_id: evidence)
         assert (await session.get(BookModel, "B36")).live_authority == "REVOKED"
@@ -351,17 +407,22 @@ async def test_regrant_after_a_drawdown_revoke_refuses_without_cooldown_and_fres
 
 
 @pytest.mark.asyncio
-async def test_regrant_after_a_drawdown_revoke_passes_once_cooled_and_re_earned(maker):
+async def test_regrant_after_a_drawdown_revoke_passes_once_cooled_and_re_earned(
+    maker: async_sessionmaker[AsyncSession], set_grant_date: Callable[[datetime.date], None]
+) -> None:
     seen: list[str] = []
 
-    def loader(book_id):
+    def loader(book_id: str) -> live_grant.PaperEvidence:
         seen.append(book_id)
         return _paper()
 
     async with maker() as session:
         await _drawdown_revoked(session)
+        set_grant_date(COOLED)
         result = await grant_stage1(session, "B36", ATTEST, COOLED, paper_evidence=loader)
+        grant = await session.get(LiveGrantModel, result.grant_id)
     assert seen == ["B36"] and result.control_state == "HALT_ENTRIES"
+    assert datetime.datetime.fromisoformat(grant.granted_at).date() == COOLED
 
 
 @pytest.mark.asyncio

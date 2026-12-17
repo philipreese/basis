@@ -7,19 +7,21 @@ cannot see must read as halted, never as fine.
 
 import copy
 import math
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, tzinfo
+from unittest.mock import patch
 
 import pytest
 import pytest_asyncio
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from backend import database, executor
+from backend import anomaly, database, executor
 from backend.anomaly import (
     _BOOK_HALTING_RULES,
     _SELF_CLEARABLE_RULES,
     LIVE_AUTHORITY_REVOKED_EVENT,
     STAKE_DRAWDOWN_HALT,
+    AnomalyFinding,
     run_post_session_anomalies,
 )
 from backend.book_fingerprint import book_config_hash
@@ -313,9 +315,19 @@ async def _seed(m, book: BookModel, *extra: object) -> None:
         await session.commit()
 
 
-async def _sweep(m, today: str = TODAY):
-    async with m() as session:
-        return await run_post_session_anomalies(session, today)
+async def _sweep(m: async_sessionmaker[AsyncSession], today: str = TODAY) -> list[AnomalyFinding]:
+    # Market dates do not freeze the wall clock used by the 30-hour mark
+    # guard. Advance both together while retaining the original stale marks.
+    sweep_now = datetime.combine(date.fromisoformat(today), NOW.timetz())
+
+    class SweepDateTime(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:
+            return sweep_now.astimezone(tz) if tz is not None else sweep_now.replace(tzinfo=None)
+
+    with patch.object(anomaly, "datetime", SweepDateTime):
+        async with m() as session:
+            return await run_post_session_anomalies(session, today)
 
 
 async def _state(m, scope: str = "B01") -> str:

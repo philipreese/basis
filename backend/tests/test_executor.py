@@ -4745,10 +4745,14 @@ class TestExpirySettlement:
 
 class TestLayerACloses:
     @pytest.mark.asyncio
-    async def test_regime_flip_closes_flagged_book_only(self, session_maker):
+    async def test_regime_flip_closes_flagged_book_only(self, session_maker: async_sessionmaker[AsyncSession]) -> None:
         # B28 (#254): entered under HIGH_VOL_NEUTRAL, tonight reads CALM_BULL
         # → close. The same situation on a non-flagged book (B01) rides.
-        def _pos(pos_id, book_id):
+        # Follow the rig's market clock so the independent 21-DTE exit never
+        # turns the non-flagged book into a close candidate as time passes.
+        expiration = market_today() + datetime.timedelta(days=45)
+
+        def _pos(pos_id: str, book_id: str) -> PositionModel:
             return PositionModel(
                 id=pos_id,
                 underlying="XSP",
@@ -4759,7 +4763,7 @@ class TestLayerACloses:
                         "option_type": "PUT",
                         "direction": "SHORT",
                         "strike": 610.0,
-                        "expiration": "2026-12-18",
+                        "expiration": expiration.isoformat(),
                         "delta": -0.3,
                         "theta": 0.02,
                         "vega": 0.1,
@@ -4767,7 +4771,7 @@ class TestLayerACloses:
                     }
                 ],
                 entry_date="2026-08-01",
-                expiration_date="2026-12-18",
+                expiration_date=expiration.isoformat(),
                 entry_premium=2.0,
                 premium_direction="CREDIT",
                 current_value_per_share=1.9,  # 5% profit — no lifecycle P1
@@ -4796,7 +4800,12 @@ class TestLayerACloses:
         broker = FakeBroker()
         broker.position_rows = [
             LegPosition(
-                con_id=1, symbol="XSP", sec_type="OPT", position=-2.0, avg_cost=0, occ_symbol="XSP261218P00610000"
+                con_id=1,
+                symbol="XSP",
+                sec_type="OPT",
+                position=-2.0,
+                avg_cost=0,
+                occ_symbol=f"XSP{expiration:%y%m%d}P00610000",
             ),
         ]
         summary = await _run(session_maker, broker)
