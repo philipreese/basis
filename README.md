@@ -331,3 +331,5 @@ The design is in [spec/research-brief.md](spec/research-brief.md) (#1131, ADR-00
 ## Testing
 
 Three enforced layers, all in CI: pytest with an 80% branch-coverage gate (every fail-closed default, latch, and gate block has a failing test), vitest + svelte-check for the frontend (the API client is generated from the backend schema, so contract drift fails the type check), and a Playwright smoke pack that boots the real stack — FastAPI on a fresh temp database plus the built frontend — and drives the flows where breakage is dangerous: boot, navigation, close-position, the HALT/RESUME round-trip, and the Books tab.
+
+Dated test scenarios control both their market date and any UTC clock used for audit timestamps or price freshness, advancing them together when a scenario moves forward. The observation tests pin their scenario date; grant tests advance an explicit clock; drawdown sweeps use the supplied scenario day. Executor fixtures that follow the rolling market clock derive their expirations and matching broker symbols from that same clock, so unrelated time exits cannot change what a test exercises.

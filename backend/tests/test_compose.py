@@ -4,15 +4,24 @@ These previously lived inside main.py route bodies, testable only through
 HTTP. The compose interface is the test surface now — no app, no DB.
 """
 
+from datetime import date
+
 import pytest
 import pytest_asyncio
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from backend import observation
 from backend.models import Base, OrderModel
 from backend.observation import compose_observation, in_flight_close_orders, resolve_in_flight_records
 from backend.performance import compose_diagnostics
 from backend.tests.test_experiment_matrix import _position
 from backend.tests.test_opportunity import _make_market_state, _make_portfolio_config
+
+
+@pytest.fixture(autouse=True)
+def _pin_observation_date(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the October-expiry fixtures outside the independent time-exit window."""
+    monkeypatch.setattr(observation, "market_today", lambda: date(2026, 8, 21))
 
 
 def _p1_position(pos_id: str = "p1"):
